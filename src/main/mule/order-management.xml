@@ -1,0 +1,352 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<mule xmlns="http://www.mulesoft.org/schema/mule/core"
+      xmlns:http="http://www.mulesoft.org/schema/mule/http"
+      xmlns:os="http://www.mulesoft.org/schema/mule/os"
+      xmlns:ee="http://www.mulesoft.org/schema/mule/ee/core"
+      xmlns:doc="http://www.mulesoft.org/schema/mule/documentation"
+      xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+      xsi:schemaLocation="
+        http://www.mulesoft.org/schema/mule/core http://www.mulesoft.org/schema/mule/core/current/mule.xsd
+        http://www.mulesoft.org/schema/mule/http http://www.mulesoft.org/schema/mule/http/current/mule-http.xsd
+        http://www.mulesoft.org/schema/mule/os http://www.mulesoft.org/schema/mule/os/current/mule-os.xsd
+        http://www.mulesoft.org/schema/mule/ee/core http://www.mulesoft.org/schema/mule/ee/core/current/mule-ee.xsd">
+
+    <os:config name="OrderStore" doc:name="Order ObjectStore Config"
+        doc:description="ObjectStore configuration for persisting order data" />
+
+    <!-- Global Error Handler -->
+	
+    <!-- POST /api/orders - Create Order -->
+    <flow name="create-order-flow" doc:name="Create Order Flow"
+        doc:description="Receives a POST request to create a new order, persists it in ObjectStore, and returns the created order with HTTP 201">
+        <http:listener path="/api/orders" allowedMethods="POST"
+            doc:name="POST /api/orders"
+            doc:description="Listens for POST requests on /api/orders to create a new order" config-ref="HTTP_Listener_config">
+            <http:response statusCode="#[vars.httpStatus default 201]">
+                <http:headers><![CDATA[#[{'Content-Type': 'application/json'}]]]></http:headers>
+            </http:response>
+            <http:error-response statusCode="#[vars.httpStatus default 500]">
+                <http:body><![CDATA[#[payload]]]></http:body>
+                <http:headers><![CDATA[#[{'Content-Type': 'application/json'}]]]></http:headers>
+            </http:error-response>
+        </http:listener>
+
+        <logger level="INFO" message="#['Received create order request for customerId: ' ++ (payload.customerId default 'null')]"
+            doc:name="Log Create Order Request"
+            doc:description="Logs the incoming create order request with the customer ID" />
+
+        <choice doc:name="Validate Required Fields"
+            doc:description="Checks that customerId, items, and totalAmount are present in the request">
+            <when expression="#[payload.customerId == null or payload.items == null or payload.totalAmount == null]"
+                doc:name="Missing Required Fields"
+                doc:description="Routes to error when required fields are missing from the request">
+                <raise-error type="APP:VALIDATION_ERROR"
+                    description="Required fields missing: customerId, items, and totalAmount are required"
+                    doc:name="Raise Validation Error"
+                    doc:description="Raises a validation error when required order fields are absent" />
+            </when>
+            <otherwise doc:name="Fields Valid"
+                doc:description="Proceeds with order creation when all required fields are present">
+                <logger level="DEBUG" message="Order payload validation passed"
+                    doc:name="Log Validation Passed"
+                    doc:description="Logs that the incoming order payload passed validation" />
+            </otherwise>
+        </choice>
+
+        <ee:transform doc:name="Build Order Object"
+            doc:description="Creates the order object with a generated UUID, timestamps, and all order fields">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/java
+var orderId = uuid()
+var currentTime = now() as String {format: "yyyy-MM-dd'T'HH:mm:ss"}
+---
+{
+    orderId: orderId,
+    customerId: payload.customerId,
+    items: payload.items,
+    totalAmount: payload.totalAmount,
+    status: payload.status default "PENDING",
+    createdAt: currentTime,
+    updatedAt: currentTime
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <os:store key="#[payload.orderId]" config-ref="OrderStore"
+            doc:name="Store Order in ObjectStore"
+            doc:description="Persists the new order in ObjectStore using the generated orderId as the key">
+            <os:value><![CDATA[#[payload]]]></os:value>
+        </os:store>
+
+        <ee:transform doc:name="Format Create Order Response"
+            doc:description="Transforms the stored order object into a JSON response for the client">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+payload]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <logger level="INFO" message="#['Order created successfully with ID: ' ++ (payload.orderId default 'unknown')]"
+            doc:name="Log Order Created Successfully"
+            doc:description="Logs the successful creation of the order with its assigned ID" />
+
+        <error-handler ref="globalErrorHandler" doc:name="Global Error Handler" />
+    </flow>
+
+    <!-- GET /api/orders - Get All Orders -->
+    <flow name="get-all-orders-flow" doc:name="Get All Orders Flow"
+        doc:description="Retrieves all orders from ObjectStore and returns them as a JSON array with total count">
+        <http:listener path="/api/orders" allowedMethods="GET"
+            doc:name="GET /api/orders"
+            doc:description="Listens for GET requests on /api/orders to retrieve all stored orders" config-ref="HTTP_Listener_config">
+            <http:response statusCode="#[vars.httpStatus default 200]">
+                <http:headers><![CDATA[#[{'Content-Type': 'application/json'}]]]></http:headers>
+            </http:response>
+            <http:error-response statusCode="#[vars.httpStatus default 500]">
+                <http:body><![CDATA[#[payload]]]></http:body>
+                <http:headers><![CDATA[#[{'Content-Type': 'application/json'}]]]></http:headers>
+            </http:error-response>
+        </http:listener>
+
+        <logger level="INFO" message="Received request to fetch all orders"
+            doc:name="Log Get All Orders Request"
+            doc:description="Logs the incoming request to retrieve all orders" />
+
+        <os:retrieve-all-keys config-ref="OrderStore"
+            doc:name="Retrieve All Order Keys"
+            doc:description="Fetches all order IDs (keys) stored in the ObjectStore" />
+
+        <set-variable variableName="orderKeys" value="#[payload]"
+            doc:name="Save Order Keys"
+            doc:description="Stores the list of all order keys in a flow variable for iteration" />
+
+        <set-variable variableName="orders" value="#[[]]"
+            doc:name="Initialize Orders List"
+            doc:description="Initializes an empty list to accumulate the retrieved order objects" />
+
+        <foreach collection="#[vars.orderKeys]"
+            doc:name="For Each Order Key"
+            doc:description="Iterates through each order key to retrieve the corresponding order object">
+            <os:retrieve key="#[payload]" config-ref="OrderStore"
+                doc:name="Retrieve Order by Key"
+                doc:description="Retrieves each individual order from the ObjectStore by its key">
+                <os:default-value><![CDATA[#[null]]]></os:default-value>
+            </os:retrieve>
+            <set-variable variableName="orders" value="#[vars.orders ++ [payload]]"
+                doc:name="Append Order to List"
+                doc:description="Appends the retrieved order to the accumulated orders list" />
+        </foreach>
+
+        <ee:transform doc:name="Format All Orders Response"
+            doc:description="Builds the final JSON response containing all orders and the total count">
+            <ee:message>
+                <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    orders: vars.orders,
+    total: sizeOf(vars.orders)
+}]]></ee:set-payload>
+            </ee:message>
+        </ee:transform>
+
+        <logger level="INFO" message="#['Retrieved ' ++ sizeOf(vars.orders) ++ ' orders']"
+            doc:name="Log Orders Retrieved"
+            doc:description="Logs the total number of orders retrieved from the ObjectStore" />
+
+        <error-handler ref="globalErrorHandler" doc:name="Global Error Handler" />
+    </flow>
+
+    <!-- GET /api/orders/{orderId} - Get Single Order -->
+    <flow name="get-order-by-id-flow" doc:name="Get Order by ID Flow"
+        doc:description="Fetches a single order by its ID from ObjectStore, returning 404 if not found">
+        <http:listener path="/api/orders/{orderId}" allowedMethods="GET"
+            doc:name="GET /api/orders/{orderId}"
+            doc:description="Listens for GET requests on /api/orders/{orderId} to retrieve a specific order" config-ref="HTTP_Listener_config">
+            <http:response statusCode="#[vars.httpStatus default 200]">
+                <http:headers><![CDATA[#[{'Content-Type': 'application/json'}]]]></http:headers>
+            </http:response>
+            <http:error-response statusCode="#[vars.httpStatus default 500]">
+                <http:body><![CDATA[#[payload]]]></http:body>
+                <http:headers><![CDATA[#[{'Content-Type': 'application/json'}]]]></http:headers>
+            </http:error-response>
+        </http:listener>
+
+        <set-variable variableName="orderId" value="#[attributes.uriParams.orderId]"
+            doc:name="Extract Order ID from URI"
+            doc:description="Extracts the orderId path parameter from the HTTP request URI" />
+
+        <logger level="INFO" message="#['Fetching order with ID: ' ++ vars.orderId]"
+            doc:name="Log Fetch Order Request"
+            doc:description="Logs the incoming request to fetch a specific order by ID" />
+
+        <os:contains key="#[vars.orderId]" config-ref="OrderStore"
+            doc:name="Check Order Exists"
+            doc:description="Checks whether an order with the given ID exists in the ObjectStore"
+            target="orderExists" />
+
+        <choice doc:name="Order Exists?"
+            doc:description="Routes the flow based on whether the requested order ID exists in the store">
+            <when expression="#[vars.orderExists == false]"
+                doc:name="Order Not Found"
+                doc:description="Handles the case when no order is found for the given ID">
+                <raise-error type="APP:ORDER_NOT_FOUND"
+                    description="#['Order not found with ID: ' ++ vars.orderId]"
+                    doc:name="Raise Order Not Found"
+                    doc:description="Raises an error to trigger the 404 response when the order does not exist" />
+            </when>
+            <otherwise doc:name="Order Found"
+                doc:description="Retrieves and returns the order when it exists in the store">
+                <os:retrieve key="#[vars.orderId]" config-ref="OrderStore"
+                    doc:name="Retrieve Order"
+                    doc:description="Fetches the order data from ObjectStore using the specified order ID" />
+                <ee:transform doc:name="Format Single Order Response"
+                    doc:description="Transforms the retrieved order Java object into a JSON response">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+payload]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+            </otherwise>
+        </choice>
+
+        <logger level="INFO" message="#['Order fetched successfully: ' ++ vars.orderId]"
+            doc:name="Log Order Fetched"
+            doc:description="Logs the successful retrieval of the order" />
+
+        <error-handler ref="globalErrorHandler" doc:name="Global Error Handler" />
+    </flow>
+
+    <!-- DELETE /api/orders/{orderId} - Delete Order -->
+    <flow name="delete-order-flow" doc:name="Delete Order Flow"
+        doc:description="Deletes an order from the ObjectStore by ID, returning 404 if not found or 200 on success">
+        <http:listener path="/api/orders/{orderId}" allowedMethods="DELETE"
+            doc:name="DELETE /api/orders/{orderId}"
+            doc:description="Listens for DELETE requests on /api/orders/{orderId} to remove a specific order" config-ref="HTTP_Listener_config">
+            <http:response statusCode="#[vars.httpStatus default 200]">
+                <http:headers><![CDATA[#[{'Content-Type': 'application/json'}]]]></http:headers>
+            </http:response>
+            <http:error-response statusCode="#[vars.httpStatus default 500]">
+                <http:body><![CDATA[#[payload]]]></http:body>
+                <http:headers><![CDATA[#[{'Content-Type': 'application/json'}]]]></http:headers>
+            </http:error-response>
+        </http:listener>
+
+        <set-variable variableName="orderId" value="#[attributes.uriParams.orderId]"
+            doc:name="Extract Order ID from URI"
+            doc:description="Extracts the orderId path parameter from the HTTP DELETE request URI" />
+
+        <logger level="INFO" message="#['Received delete request for order ID: ' ++ vars.orderId]"
+            doc:name="Log Delete Order Request"
+            doc:description="Logs the incoming request to delete a specific order by ID" />
+
+        <os:contains key="#[vars.orderId]" config-ref="OrderStore"
+            doc:name="Check Order Exists"
+            doc:description="Verifies the order exists before attempting deletion"
+            target="orderExists" />
+
+        <choice doc:name="Order Exists?"
+            doc:description="Routes to deletion or error based on whether the order ID exists in the store">
+            <when expression="#[vars.orderExists == false]"
+                doc:name="Order Not Found"
+                doc:description="Handles the case when the order to delete does not exist">
+                <raise-error type="APP:ORDER_NOT_FOUND"
+                    description="#['Order not found with ID: ' ++ vars.orderId]"
+                    doc:name="Raise Order Not Found"
+                    doc:description="Raises an error to trigger the 404 response when the order to delete is not found" />
+            </when>
+            <otherwise doc:name="Order Found - Delete"
+                doc:description="Proceeds with deletion when the order exists in the ObjectStore">
+                <os:remove key="#[vars.orderId]" config-ref="OrderStore"
+                    doc:name="Remove Order from ObjectStore"
+                    doc:description="Permanently removes the order from the ObjectStore" />
+                <ee:transform doc:name="Format Delete Success Response"
+                    doc:description="Builds a JSON response confirming successful deletion of the order">
+                    <ee:message>
+                        <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    message: "Order deleted successfully",
+    orderId: vars.orderId,
+    deletedAt: now() as String {format: "yyyy-MM-dd'T'HH:mm:ss"}
+}]]></ee:set-payload>
+                    </ee:message>
+                </ee:transform>
+                <logger level="INFO" message="#['Order deleted successfully: ' ++ vars.orderId]"
+                    doc:name="Log Order Deleted"
+                    doc:description="Logs the successful deletion of the order" />
+            </otherwise>
+        </choice>
+
+        <error-handler ref="globalErrorHandler" doc:name="Global Error Handler" />
+    </flow>
+	<error-handler name="globalErrorHandler" doc:name="Global Error Handler">
+        <on-error-continue type="APP:ORDER_NOT_FOUND" enableNotifications="true" logException="false"
+            doc:name="Handle Order Not Found"
+            doc:description="Returns HTTP 404 when an order ID is not found in the ObjectStore">
+            <ee:transform doc:name="Format 404 Response"
+                doc:description="Builds a JSON error response with status 404 and an error message">
+                <ee:message>
+                    <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    status: 404,
+    message: "Order not found",
+    error: error.description default "The requested order does not exist"
+}]]></ee:set-payload>
+                </ee:message>
+                <ee:variables>
+                    <ee:set-variable variableName="httpStatus"><![CDATA[404]]></ee:set-variable>
+                </ee:variables>
+            </ee:transform>
+        </on-error-continue>
+        <on-error-continue type="APP:VALIDATION_ERROR" enableNotifications="true" logException="false"
+            doc:name="Handle Validation Error"
+            doc:description="Returns HTTP 400 when request payload validation fails">
+            <ee:transform doc:name="Format 400 Response"
+                doc:description="Builds a JSON error response with status 400 and validation error details">
+                <ee:message>
+                    <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    status: 400,
+    message: "Bad request",
+    error: error.description default "Invalid request payload"
+}]]></ee:set-payload>
+                </ee:message>
+                <ee:variables>
+                    <ee:set-variable variableName="httpStatus"><![CDATA[400]]></ee:set-variable>
+                </ee:variables>
+            </ee:transform>
+        </on-error-continue>
+        <on-error-continue type="ANY" enableNotifications="true" logException="true"
+            doc:name="Handle Generic Error"
+            doc:description="Catches all other unexpected errors and returns HTTP 500">
+            <ee:transform doc:name="Format 500 Response"
+                doc:description="Builds a JSON error response with status 500 for unexpected errors">
+                <ee:message>
+                    <ee:set-payload><![CDATA[%dw 2.0
+output application/json
+---
+{
+    status: 500,
+    message: "Internal server error",
+    error: error.description default "An unexpected error occurred"
+}]]></ee:set-payload>
+                </ee:message>
+                <ee:variables>
+                    <ee:set-variable variableName="httpStatus"><![CDATA[500]]></ee:set-variable>
+                </ee:variables>
+            </ee:transform>
+        </on-error-continue>
+    </error-handler>
+	
+</mule>
